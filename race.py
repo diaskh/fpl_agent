@@ -1,4 +1,4 @@
-"""Whole-league cumulative-points bar chart race."""
+"""Top-ten cumulative-points bar chart race."""
 from __future__ import annotations
 
 import io
@@ -81,12 +81,10 @@ def render_race(spec: dict) -> io.BytesIO:
     # Leading NaNs are intentional: bar_chart_race leaves those managers absent until
     # their first verified league snapshot, while interpolating only known transitions.
 
-    # Add eight small value stages per gameweek transition, followed by a duplicate
-    # endpoint. The duplicate creates a short editorial pause at every GW while the
-    # staged values keep movement continuous. Late entrants remain absent until their
-    # first real snapshot instead of being interpolated from an invented zero.
-    staged_rows = [frame.iloc[0], frame.iloc[0]]
-    staged_labels = [frame.index[0], frame.index[0]]
+    # Keep rank changes close to score crossings. Include each GW endpoint
+    # exactly once so playback continues straight into the next transition.
+    staged_rows = [frame.iloc[0]]
+    staged_labels = [frame.index[0]]
     for position in range(1, len(frame)):
         previous, current = frame.iloc[position - 1], frame.iloc[position]
         for stage in range(1, 9):
@@ -97,8 +95,6 @@ def render_race(spec: dict) -> io.BytesIO:
                 values = previous + (current - previous) * alpha
             staged_rows.append(values)
             staged_labels.append(frame.index[position] if stage == 8 else frame.index[position - 1])
-        staged_rows.append(current)
-        staged_labels.append(frame.index[position])
     frame = pd.DataFrame(staged_rows, index=staged_labels)
 
     from matplotlib import font_manager
@@ -117,7 +113,7 @@ def render_race(spec: dict) -> io.BytesIO:
              fontfamily='Inter', fontsize=12, color=MUTED, weight='bold')
     fig.text(.06, .87, 'ГОНКА ЗА ЛИДЕРСТВОМ',
              fontfamily='Oswald', fontsize=36, color=INK, weight='bold')
-    fig.text(.06, .81, 'Как менялась общая сумма очков от тура к туру',
+    fig.text(.06, .81, 'Топ-10 по сумме очков в каждом туре',
              fontfamily='Inter', fontsize=15, color=INK)
     fig.text(.06, .035, f"Источник: Fantasy Premier League · обновлено {spec['synced_at']} UTC",
              fontfamily='Inter', fontsize=10, color=MUTED)
@@ -134,7 +130,7 @@ def render_race(spec: dict) -> io.BytesIO:
             filename=destination,
             orientation="h",
             sort="desc",
-            n_bars=len(frame.columns),
+            n_bars=min(10, len(frame.columns)),
             fixed_order=False,
             fixed_max=False,
             steps_per_period=steps_per_period,

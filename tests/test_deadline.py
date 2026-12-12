@@ -30,7 +30,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.fpl = SimpleNamespace(members=AsyncMock(return_value=[{"entry": 1, "player_name": "Manager", "entry_name": "Team"}]), get=AsyncMock(side_effect=self.get))
         self.service = Service(Config('', -1, 1, 1, '', ''), self.db, self.fpl, None)
         self.bootstrap = {"events": [{"id": 2, "deadline_time": "2020-01-01T00:00:00Z"}], "elements": [{"id": 1, "web_name": "Out"}, {"id": 2, "web_name": "In"}]}
-        self.bot = SimpleNamespace(send_message=AsyncMock())
+        self.bot = SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock())
 
     async def asyncTearDown(self):
         await self.db.close()
@@ -38,7 +38,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def get(self, path):
         if path.endswith('/picks/'):
-            return {"picks": [{}] * 15, "active_chip": "bboost", "entry_history": {"event": 2, "event_transfers": 1, "event_transfers_cost": 0}}
+            return {"picks": [{"element": 2, "is_captain": True}] + [{}] * 14, "active_chip": "bboost", "entry_history": {"event": 2, "event_transfers": 1, "event_transfers_cost": 0}}
         if path.endswith('/history/'):
             return {"current": [{"event": 1, "event_transfers": 0}], "chips": []}
         return [{"event": 2, "element_out": 1, "element_in": 2}]
@@ -51,9 +51,34 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         text = self.bot.send_message.call_args.kwargs['text']
         self.assertIn('Out → In', text)
         self.assertIn('Бенч-буст', text)
+        self.assertIn('Капитан: In', text)
         self.assertIn('GW3: 1', text)
         await self.service.poll_deadlines(self.bot, self.bootstrap)
         self.assertEqual(self.bot.send_message.await_count, 1)
+
+        self.bot.send_photo.assert_awaited_once()
+        self.assertTrue(self.bot.send_photo.call_args.kwargs["photo"].startswith(b"\x89PNG"))
+
+    async def test_league_counts_ignore_multiplier_and_vice(self):
+        self.fpl.members.return_value = [
+            {"entry": i, "player_name": str(i), "entry_name": "Team"} for i in range(3)
+        ]
+
+        async def get(path):
+            payload = await self.get(path)
+            if path.endswith("/picks/"):
+                if path.startswith("entry/0/"):
+                    payload["active_chip"] = "3xc"
+                    payload["picks"][0]["multiplier"] = 3
+                if path.startswith("entry/2/"):
+                    payload["picks"][0]["element"] = 1
+                payload["picks"][1] = {"element": 3, "is_vice_captain": True}
+            return payload
+
+        self.fpl.get.side_effect = get
+        parts = await build_messages(self.fpl, 1, 2, self.bootstrap)
+        self.assertEqual(parts[-1]["captains"], [("In", 2), ("Out", 1)])
+        self.assertIn("2 · Team\nКапитан: Out", parts[0])
 
     async def test_timeout_never_blindly_resends(self):
         await self.service.set_metadata('deadline-baseline', '[]')

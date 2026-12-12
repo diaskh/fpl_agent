@@ -80,9 +80,18 @@ def due_fixture_groups(fixtures, now=None):
             if datetime.fromisoformat(kickoff.replace("Z", "+00:00")) + timedelta(hours=2) <= now]
 
 
+MONTH_NAMES = frozenset(
+    "january february march april may june july august september october november december".split()
+)
+
+
 def month_phase(phases, gw):
     # Overall (id=1) overlaps every monthly phase; never select it as a month.
     matches = [p for p in phases if p["id"] != 1 and p["start_event"] <= gw <= p["stop_event"]]
+    if len(matches) > 1:
+        monthly = [p for p in matches if p["name"].strip().casefold() in MONTH_NAMES]
+        if len(monthly) == 1:
+            return monthly[0]
     if len(matches) != 1:
         raise ValueError(f"Expected one monthly phase for GW{gw}, found {len(matches)}")
     return matches[0]
@@ -166,7 +175,7 @@ class Store:
         provisional = bool(event and not (event["finished"] and event["data_checked"]))
         if not event or (provisional and (not event.get("is_current") or latest_available(bootstrap) != gw_id)):
             raise ValueError(f"GW{gw_id} is not finished and data-checked")
-        month_phase(bootstrap["phases"], gw_id)
+        phase = month_phase(bootstrap["phases"], gw_id)
         current_ranks = historical_ranks(histories, gw_id)
         previous_ranks = historical_ranks(histories, gw_id - 1)
         # Use official league ranks when the endpoint represents this exact event.
@@ -209,8 +218,8 @@ class Store:
         # Fetch everything before touching the snapshot. A failure cannot leave partial data.
         try:
             await self.db.execute("BEGIN")
-            await self.db.executemany("UPDATE gameweeks SET phase_id=? WHERE id=?",
-                                     [(month_phase(bootstrap["phases"], e["id"])["id"], e["id"]) for e in bootstrap["events"]])
+            # Future phase overlaps must not block the current snapshot.
+            await self.db.execute("UPDATE gameweeks SET phase_id=? WHERE id=?", (phase["id"], gw_id))
             await self.db.executemany("INSERT INTO managers VALUES (?,?,?) ON CONFLICT(entry_id) DO UPDATE SET entry_name=excluded.entry_name,player_name=excluded.player_name",
                                      [(m["entry"], m["entry_name"], m["player_name"]) for m in members])
             for table in ("standings", "picks", "autosubs", "live_points"):

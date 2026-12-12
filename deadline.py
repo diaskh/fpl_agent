@@ -1,4 +1,5 @@
 """Deterministic deadline reports from public, locked FPL data."""
+from collections import Counter
 from datetime import datetime, timezone
 
 CHIPS = {"wildcard": "Вайлдкард", "freehit": "Фри-хит", "bboost": "Бенч-буст", "3xc": "Тройной капитан"}
@@ -37,12 +38,18 @@ def free_transfers(history, chips, gw, settings):
 async def build_messages(fpl, league_id, gw, bootstrap):
     names = {p["id"]: p["web_name"] for p in bootstrap["elements"]}
     blocks = []
+    counts = Counter()
     for member in await fpl.members(league_id):
         entry = member["entry"]
         picks = await fpl.get(f"entry/{entry}/event/{gw}/picks/")
         h = picks["entry_history"]
         if h["event"] != gw or len(picks["picks"]) != 15:
             raise ValueError("Locked squad not ready")
+        selected = [p.get("element") for p in picks["picks"] if p.get("is_captain")]
+        if len(selected) != 1 or selected[0] is None:
+            raise ValueError("Captain pick not ready")
+        captain = selected[0]
+        counts[captain] += 1
         history = await fpl.get(f"entry/{entry}/history/")
         transfers = await fpl.get(f"entry/{entry}/transfers/")
         transfers = [t for t in transfers if t["event"] == gw]
@@ -70,6 +77,7 @@ async def build_messages(fpl, league_id, gw, bootstrap):
         current = [r for r in history["current"] if r["event"] != gw] + [h]
         bank = free_transfers(current, chips, gw, bootstrap.get("game_settings", {}))
         lines = [f'{member["player_name"]} · {member["entry_name"]}']
+        lines.append(f'Капитан: {names.get(captain, f"#{captain}")}')
         for t in sorted(transfers, key=lambda t: t.get("time", "")):
             lines.append(f'{names.get(t["element_out"], "#" + str(t["element_out"]))} → {names.get(t["element_in"], "#" + str(t["element_in"]))}')
         if chip == "freehit":
@@ -85,9 +93,12 @@ async def build_messages(fpl, league_id, gw, bootstrap):
         blocks.append("\n".join(lines))
     if not blocks:
         raise ValueError("No managers")
-    title = f"Трансферы и чипы · GW{gw}\nБаланс на момент дедлайна, с начислением следующего тура.\n\n"
+    title = f"Трансферы, чипы и капитаны · GW{gw}\nБаланс на момент дедлайна, с начислением следующего тура.\n\n"
     messages, message = [], title
     for block in blocks:
+        if message != title and len((message + block + "\n\n").encode("utf-16-le")) > 7800:
+            messages.append(message.rstrip())
+            message = title
         for line in (block + "\n\n").splitlines(keepends=True):
             # Conservative limit also covers Telegram's UTF-16 length counting.
             if len((message + line).encode("utf-16-le")) // 2 > 3900:
@@ -96,4 +107,51 @@ async def build_messages(fpl, league_id, gw, bootstrap):
             message += line
     if message.strip():
         messages.append(message.rstrip())
+    # Store the photo as a final delivery item so retries use the same picks.
+    captains = [(names.get(pid, f"#{pid}"), n) for pid, n in counts.items()]
+    captains.sort(key=lambda row: (-row[1], row[0]))
+    messages.append({"captains": captains})
     return messages
+
+
+def captain_photo(gw, captains):
+    """Render the saved league counts."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from visuals import ACCENT, BLUE, CARD, INK, MUTED, PAPER, RULE, fit_text, font, headline
+
+    total = sum(n for _, n in captains)
+    height = 306 + 106 * len(captains)
+    image = Image.new("RGB", (1080, height), PAPER)
+    draw = ImageDraw.Draw(image)
+
+    def label(x, y, text, size, color=INK, anchor="lm", bold=True):
+        draw.text((x, y), text, font=font(size, bold), fill=color, anchor=anchor)
+
+    label(58, 56, "FPL   /   МИНИ-ЛИГА", 27, ACCENT)
+    label(1022, 56, f"GW{gw}", 32, ACCENT, "rm")
+    headline(draw, (56, 106), "Капитаны тура", 88, 960)
+    label(58, 251, f"Всего менеджеров  ·  {total}", 28, MUTED, bold=False)
+    label(815, 251, "Выбрали", 25, MUTED, "rm")
+    label(1022, 251, "Доля", 25, MUTED, "rm")
+    draw.line((58, 284, 1022, 284), RULE, 2)
+    for i, (name, count) in enumerate(captains):
+        y = 342 + i * 106
+        color = ACCENT if count == captains[0][1] else BLUE
+        text, face = fit_text(draw, name, 37, 320, bold=True)
+        draw.text((58, y), text, font=face, fill=INK, anchor="lm")
+        draw.rectangle((395, y-13, 735, y+13), CARD)
+        draw.rectangle((395, y-13, 395 + round(340*count/total), y+13), color)
+        label(815, y, str(count), 34, INK, "rm", False)
+        share = f"{100*count/total:.1f}".removesuffix(".0").replace(".", ",")
+        label(1022, y, share + "%", 41, color, "rm")
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+async def send_part(bot, chat_id, gw, part):
+    if isinstance(part, str):
+        await bot.send_message(chat_id=chat_id, text=part)
+    else:
+        await bot.send_photo(chat_id=chat_id, photo=captain_photo(gw, part["captains"]))

@@ -132,6 +132,54 @@ class DataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await calculate(self.db, 3))["top_scorers"][0]["points"], 23)
         service.broadcast.assert_not_awaited()
 
+    @patch("bot.render_race", return_value=b"video")
+    async def test_final_graph_album_once_across_restart(self, render):
+        config = Config("", -100, 1, 836115, "", "")
+        service = Service(config, self.db, self.fpl, None)
+        bot = SimpleNamespace(send_media_group=AsyncMock(), send_video=AsyncMock())
+        await self.make_live()
+        await service.poll(bot)
+        self.bootstrap["events"][2]["finished"] = True
+        await service.poll(bot)
+        bot.send_video.assert_not_awaited()
+        bot.send_media_group.assert_not_awaited()
+        self.bootstrap["events"][2]["data_checked"] = True
+        await service.poll(bot)
+        await Service(config, self.db, self.fpl, None).poll(bot)
+        bot.send_video.assert_awaited_once()
+        self.assertEqual(render.call_args.args[0]["gw"], 3)
+        bot.send_media_group.assert_awaited_once()
+        args = bot.send_media_group.await_args.kwargs
+        self.assertEqual(args["chat_id"], -100)
+        self.assertEqual(len(args["media"]), 4)
+        self.assertIn("GW3", args["media"][0].caption)
+
+    async def test_graph_rejection_retries_but_timeout_blocks_duplicates(self):
+        service = Service(Config("", -100, 1, 836115, "", ""), self.db, self.fpl, None)
+        await self.seed()
+        await service.pending_graphs({"events": []})
+        bot = SimpleNamespace(send_photo=AsyncMock(side_effect=[Forbidden("blocked"), TimedOut()]))
+        with self.assertRaises(Forbidden):
+            await service.post_graphs(bot, 1)
+        self.assertIn(1, await service.pending_graphs(self.bootstrap))
+        with self.assertRaises(TimedOut):
+            await service.post_graphs(bot, 1)
+        self.assertEqual(await service.pending_graphs(self.bootstrap), [2, 3])
+
+    async def test_future_overlap_does_not_block_sync(self):
+        self.bootstrap["phases"].append(
+            {"id": 4, "name": "October", "start_event": 3, "stop_event": 3})
+        await self.seed()
+        self.assertEqual((await calculate(self.db, 2))["month_phase"]["id"], 2)
+        with self.assertRaisesRegex(ValueError, "GW3, found 2"):
+            await self.store.sync_gameweek(3)
+
+    def test_overlapping_competition_phase(self):
+        phases = [{"id": 20, "name": "Competition", "start_event": 16, "stop_event": 19},
+                  {"id": 6, "name": "December", "start_event": 13, "stop_event": 18}]
+        for gw in (14, 16):
+            self.assertEqual(month_phase(phases, gw)["id"], 6)
+
     async def test_exact_metrics_and_as_of_month(self):
         await self.seed()
         await self.store.sync_gameweek(3)
@@ -204,6 +252,19 @@ class DataTests(unittest.IsolatedAsyncioTestCase):
         empty = await calculate(self.db, 2)
         for field in ("best_captain", "highest_climb", "highest_drop"):
             self.assertEqual(empty[field], [])
+
+    async def test_fixture_group_omits_zero_captain_tie(self):
+        await self.seed()
+        stats = await calculate(self.db, 2)
+        stats["fixture_group_label"] = "20:00 UTC"
+        self.assertIn("CAPTAIN", blocks(stats)[0])
+        stats["best_captain"] = [dict(row, points=0) for row in stats["best_captain"]] * 21
+        recap, season = blocks(stats)
+        self.assertNotIn("CAPTAIN", recap)
+        self.assertIn("SEASON_CAPTAIN", season)
+        self.assertIn("CLIMB", recap)
+        del stats["fixture_group_label"]
+        self.assertIn("CAPTAIN", blocks(stats)[0])
 
     async def test_resync_replaces_autosubs_and_does_not_duplicate(self):
         await self.seed()
@@ -391,7 +452,7 @@ class DataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(historical["kind"], "history")
         self.assertEqual({r["entry_name"] for r in historical["rows"]}, {"Team_1!*", "Team_2!*"})
 
-    async def test_race_command_sends_whole_league_video(self):
+    async def test_race_command_sends_top_ten_video(self):
         await self.seed()
         service = Service(Config("", -100, 1, 836115, "", ""), self.db, self.fpl, None)
         message = SimpleNamespace(reply_text=AsyncMock(), reply_video=AsyncMock())
@@ -403,7 +464,7 @@ class DataTests(unittest.IsolatedAsyncioTestCase):
         message.reply_video.assert_awaited_once()
         sent = message.reply_video.call_args.kwargs
         self.assertTrue(sent["supports_streaming"])
-        self.assertIn("Вся мини-лига", sent["caption"])
+        self.assertIn("Топ-10", sent["caption"])
 
     async def test_race_spec_contains_every_manager_and_week(self):
         await self.seed()

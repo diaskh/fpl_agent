@@ -9,7 +9,7 @@ LOG = logging.getLogger(__name__)
 SYSTEM_PROMPT = '''You are a professional yet witty sports commentator for a Telegram Fantasy Premier League chat. You will be provided with a JSON of exact, pre-calculated stats for Gameweek X. Your job is to format these stats into two distinct, highly readable Telegram messages using Telegram MarkdownV2. Ensure you escape reserved characters correctly. Do NOT alter any numeric values or calculations.
 **CRITICAL LANGUAGE INSTRUCTION:**
 
-**Message 1 (Russian) content:** Gameweek Recap (Top 10 Scorers, Top 5 Bench Warmers, Best Captain, Highest Climb/Drop).
+**Message 1 (Russian) content:** Gameweek Recap (Top 10 Scorers, Top 5 Bench Warmers, Best Captain if supplied, Highest Climb/Drop).
 **Message 2 (Russian) content:** Cumulative Stats (Top 3 Managers of the Month, Top 3 Season Bench Warmers, Top 3 Season Captains).
 Output the result strictly as a valid JSON array containing exactly two string elements: ["<message 1 in Russian>", "<message 2 in Russian>"].'''
 
@@ -42,7 +42,7 @@ def blocks(stats):
     month = month_names.get(phase["name"], phase["name"])
     group_note = f' · после матчей {stats["fixture_group_label"]}' if stats.get("fixture_group_label") else ""
     live_note = (f'{group_note} · Предварительно · {stats["synced_at"]} UTC\nОчки по текущим множителям FPL с вычетом штрафов за трансферы. Бонусы, автозамены и капитан могут измениться.' if stats.get("provisional") else group_note)
-    return [
+    sections = [
         {"GW_TITLE": f'⚽ Результаты тура {stats["gameweek"]}' + live_note,
          "SCORERS": "🏆 Лучшие по очкам\n" + table(stats["top_scorers"]),
          "BENCH": "🪑 Очки на скамейке\n" + table(stats["bench_warmers"]),
@@ -54,6 +54,9 @@ def blocks(stats):
          "SEASON_BENCH": "🪑 Топ-3 сезона по очкам на скамейке\n" + table(stats["season_bench_warmer"]),
          "SEASON_CAPTAIN": "🎯 Топ-3 сезона по очкам капитана\n" + table(stats["season_best_captain"])}
     ]
+    if group_note and not any(row["points"] for row in stats["best_captain"]):
+        del sections[0]["CAPTAIN"]
+    return sections
 
 
 def render(raw, sections):

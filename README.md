@@ -34,6 +34,22 @@ rules and soft tinted regions or cards. History charts use numbered endpoints
 and a separate team key. The race video uses the same bundled fonts and colours.
 Styling does not change score calculations, cup progression or chart commands.
 
+### Automatic gameweek graphs
+
+Every 15 minutes the bot checks for newly finished, data-checked gameweeks.
+The first poll records already closed weeks without posting them. Later polls
+send one album per newly closed week to the configured chat, in order of form
+(from GW3), history for the top ten and full league (from GW2), then density
+using the final cumulative totals for that week. GW1 gets a single photo.
+Manual graph requests do not change automatic delivery state.
+
+SQLite metadata stores `graph-baseline` and `graph-post:<gw>`. A confirmed
+send is marked `sent`. A timeout or interruption leaves `uncertain` and
+blocks automatic retries for that week only. Inspect the chat before recovery.
+With the service stopped, set the uncertain value to `sent` if visible or
+delete only that week's uncertain key if definitely absent, then restart.
+The report `resolve` command does not apply to graph albums.
+
 Every group member can use `/graph` (or `/graph density`) to request a Russian
 league-density PNG. It uses every team's exact cumulative `total` from freshly fetched
 **Overall standings (phase 1)** across all pages, never gameweek points, monthly totals,
@@ -61,14 +77,15 @@ missing scores are never replaced with zero.
 
 `/graph history` retains the two season-long rank charts (top 10 and all managers).
 
-`/race` refreshes the latest data and sends an MP4 bar-chart race for every manager in
-the mini-league, covering GW1 through the latest available gameweek and animating
+`/race` refreshes the latest data and sends an MP4 bar-chart race showing the top 10 at each point in time, covering GW1 through the latest available gameweek and animating
 cumulative total points. It uses `bar-chart-race==0.1.0` with a wide pandas DataFrame as
 required by the package. A manager without earlier verified league snapshots remains
 absent until their first stored gameweek; the bot never substitutes unknown scores with
 zero. MP4 output requires FFmpeg to be installed and visible on PATH.
+The bot also posts the video after GW3, GW6, GW9 and every third confirmed week thereafter.
+Weeks already closed on first startup are skipped. Delivery uses race-baseline and race-post:<gw>.
 Race timing adapts to the number of stored gameweeks, targets roughly fifteen seconds,
-renders approximately 30 frames per second, and briefly pauses on each gameweek.
+renders approximately 30 frames per second, and moves continuously between gameweeks.
 All reports and source footers use Russian. Proper names remain unchanged.
 
 ## Complete bootstrap storage (latest only)

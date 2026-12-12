@@ -13,7 +13,7 @@ from pathlib import Path
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import dotenv_values
 from openai import AsyncOpenAI
-from telegram import Update
+from telegram import InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import Application, CommandHandler
@@ -24,7 +24,7 @@ from charts import chart_spec, render_chart
 from race import race_spec, render_race
 from density import render_density
 from form import form_spec, render_form
-from deadline import build_messages, passed_deadlines
+from deadline import build_messages, passed_deadlines, send_part
 from cup import Cup
 
 LOG = logging.getLogger(__name__)
@@ -175,7 +175,7 @@ class Service:
             for index in range(count, len(messages)):
                 await self.set_metadata(marker, str(index))
                 try:
-                    await bot.send_message(chat_id=self.config.chat_id, text=messages[index])
+                    await send_part(bot, self.config.chat_id, gw, messages[index])
                 except (BadRequest, Forbidden, RetryAfter):
                     await self.db.execute("DELETE FROM metadata WHERE key=?", (marker,))
                     await self.db.commit()
@@ -184,19 +184,88 @@ class Service:
                 await self.db.execute("DELETE FROM metadata WHERE key=?", (marker,))
                 await self.db.commit()
 
+    async def pending_graphs(self, bootstrap, kind="graph"):
+        closed = {e["id"] for e in bootstrap["events"] if e["finished"] and e["data_checked"]}
+        saved = await rows(self.db, "SELECT value FROM metadata WHERE key=?", (f"{kind}-baseline",))
+        if not saved:
+            await self.set_metadata(f"{kind}-baseline", json.dumps(sorted(closed)))
+            return []
+        recorded = await rows(self.db, "SELECT key FROM metadata WHERE key LIKE ?", (f"{kind}-post:%",))
+        return sorted(closed - set(json.loads(saved[0]["value"])) -
+                      {int(r["key"].split(":")[1]) for r in recorded})
+
+    async def post_race(self, bot, gw):
+        spec = await race_spec(self.db, gw)
+        if spec["provisional"]:
+            raise ValueError("Unconfirmed race results")
+        video = await asyncio.to_thread(render_race, spec)
+        key = f"race-post:{gw}"
+        await self.set_metadata(key, "uncertain")
+        try:
+            await bot.send_video(chat_id=self.config.chat_id, video=video, supports_streaming=True,
+                                 caption=f"Гонка за лидерством • Топ-10 • GW1–GW{gw} • Итоги")
+        except (BadRequest, Forbidden, RetryAfter):
+            await self.db.execute("DELETE FROM metadata WHERE key=?", (key,))
+            await self.db.commit()
+            raise
+        await self.set_metadata(key, "sent")
+
+    async def post_graphs(self, bot, gw):
+        # Use the closed week's totals even if a newer week has already started.
+        snapshot = await rows(self.db, "SELECT s.synced_at FROM sync_runs s JOIN result_status r "
+                              "USING(gw_id) WHERE s.gw_id=? AND r.provisional=0", (gw,))
+        if not snapshot:
+            raise ValueError("Missing final graph snapshot")
+        photos = []
+        if gw >= 3:
+            spec = await form_spec(self.db, gw)
+            if spec["provisional"]:
+                raise ValueError("Unconfirmed form history")
+            photos.append(await asyncio.to_thread(render_form, spec))
+        if gw >= 2:
+            for scope in ("top10", "all"):
+                spec = await chart_spec(self.db, gw, "history", scope)
+                photos.append(await asyncio.to_thread(render_chart, spec))
+        totals = await rows(self.db, "SELECT total_points FROM standings WHERE gw_id=?", (gw,))
+        photos.append(await asyncio.to_thread(render_density, [r["total_points"] for r in totals],
+                                              snapshot[0]["synced_at"][:16], False))
+        caption = f"Итоги GW{gw} · " + {1: "плотность таблицы", 2: "история мест и плотность таблицы"}.get(
+            gw, "форма, история мест и плотность таблицы")
+        media = [InputMediaPhoto(photo, caption=caption if i == 0 else None)
+                 for i, photo in enumerate(photos)] if len(photos) > 1 else []
+        key = f"graph-post:{gw}"
+        # A timeout can mean Telegram accepted the album. Never retry it blindly.
+        await self.set_metadata(key, "uncertain")
+        try:
+            if media:
+                await bot.send_media_group(chat_id=self.config.chat_id, media=media)
+            else:
+                await bot.send_photo(chat_id=self.config.chat_id, photo=photos[0], caption=caption)
+        except (BadRequest, Forbidden, RetryAfter):
+            await self.db.execute("DELETE FROM metadata WHERE key=?", (key,))
+            await self.db.commit()
+            raise
+        await self.set_metadata(key, "sent")
+        LOG.info("GW%s graphs sent (%s photos)", gw, len(photos))
+
     async def poll(self, bot):
         if self.lock.locked():
             return
         async with self.lock:
             try:
                 bootstrap = await self.fpl.get("bootstrap-static/")
+                graph_weeks = await self.pending_graphs(bootstrap)
+                race_weeks = await self.pending_graphs(bootstrap, "race")
                 # Cup settlement/publication is independent of regular live reports.
                 try:
                     await self.cup.advance(bootstrap)
                     await self.cup.deliver(bot)
                 except Exception as exc:
                     LOG.error("Cup polling failed (%s)", type(exc).__name__)
-                await self.poll_deadlines(bot, bootstrap)
+                try:
+                    await self.poll_deadlines(bot, bootstrap)
+                except Exception as exc:
+                    LOG.error("Deadline polling failed (%s)", type(exc).__name__)
                 await self.store.sync_bootstrap(bootstrap)
                 fixtures = await self.fpl.get("fixtures/")
                 await self.store.sync_fixtures(fixtures)
@@ -205,6 +274,18 @@ class Service:
                     return
                 # Keep the live snapshot fresh even while the current fixture group is playing.
                 await self.store.ensure_through(available, bootstrap)
+                for gw in graph_weeks:
+                    try:
+                        await self.post_graphs(bot, gw)
+                    except Exception as exc:
+                        LOG.error("GW%s graph publication failed (%s). Check graph-post:%s in metadata.",
+                                  gw, type(exc).__name__, gw)
+                for gw in race_weeks:
+                    if gw % 3 == 0:
+                        try:
+                            await self.post_race(bot, gw)
+                        except Exception:
+                            LOG.exception("GW%s race publication failed. Check race-post:%s", gw, gw)
                 current_fixtures = [f for f in fixtures if f.get("event") == available]
                 due = due_fixture_groups(current_fixtures)
                 baseline_key = f"fixture-baseline:{available}"
@@ -339,8 +420,8 @@ async def transfers_command(update, context):
                 await message.reply_text("Выберите тур, дедлайн которого уже прошёл.")
                 return
             messages = await build_messages(service.fpl, service.config.league_id, gw, bootstrap)
-            for text in messages:
-                await context.bot.send_message(chat_id=service.config.chat_id, text=text)
+            for part in messages:
+                await send_part(context.bot, service.config.chat_id, gw, part)
             if update.effective_chat and update.effective_chat.id != service.config.chat_id:
                 await message.reply_text(f"Трансферы за GW{gw} отправлены в настроенный чат.")
         except Exception as exc:
@@ -427,7 +508,7 @@ async def race_command(update, context):
     if service.lock.locked():
         await message.reply_text("Данные уже обновляются. Попробуйте ещё раз через минуту.")
         return
-    await message.reply_text("Готовлю гонку всей мини-лиги — это может занять около минуты…")
+    await message.reply_text("Готовлю гонку топ-10 — это может занять около минуты…")
     try:
         async with service.lock:
             bootstrap = await service.fpl.get("bootstrap-static/")
@@ -442,7 +523,7 @@ async def race_command(update, context):
         video = await asyncio.to_thread(render_race, spec)
         state = "предварительные данные" if spec["provisional"] else "подтверждённые данные"
         await message.reply_video(video=video, supports_streaming=True,
-                                  caption=f"Вся мини-лига • GW1–GW{gw} • {state}. Очки нарастающим итогом; поздние участники появляются с первого сохранённого тура.")
+                                  caption=f"Топ-10 • GW1–GW{gw} • {state}. Очки нарастающим итогом; поздние участники появляются с первого сохранённого тура.")
     except Exception as exc:
         LOG.exception("Bar chart race generation failed (%s)", type(exc).__name__)
         await message.reply_text("Не удалось создать гонку. Проверьте bar-chart-race и FFmpeg в окружении бота.")
@@ -491,6 +572,9 @@ async def deadline_preview(config, gw=None):
         print(f"GW{gw} deadline: {event['deadline_time']} (UTC). Deadline passed.")
         print("Preview only: no Telegram messages sent; no database changes.")
         for index, message in enumerate(messages, 1):
+            if isinstance(message, dict):
+                message = "Капитаны · фото\n" + "\n".join(
+                    f"{name} · {count}" for name, count in message["captains"])
             print(f"\n--- Message {index}/{len(messages)} ---\n{message}")
     finally:
         await fpl.client.aclose()
