@@ -23,6 +23,7 @@ from formatting import format_messages
 from charts import chart_spec, render_chart
 from race import race_spec, render_race
 from density import render_density
+from rebels import rebels_spec, render_rebels
 from form import form_spec, render_form
 from deadline import build_messages, passed_deadlines, send_part
 from cup import Cup
@@ -231,6 +232,13 @@ class Service:
                                               snapshot[0]["synced_at"][:16], False))
         caption = f"Итоги GW{gw} · " + {1: "плотность таблицы", 2: "история мест и плотность таблицы"}.get(
             gw, "форма, история мест и плотность таблицы")
+        try:
+            rebels = await rebels_spec(self.db, gw)
+            if rebels:
+                photos.append(await asyncio.to_thread(render_rebels, rebels))
+                caption += " · Шаблон против бунтарей"
+        except Exception:
+            LOG.exception("GW%s uniqueness chart unavailable, sending remaining graphs", gw)
         media = [InputMediaPhoto(photo, caption=caption if i == 0 else None)
                  for i, photo in enumerate(photos)] if len(photos) > 1 else []
         key = f"graph-post:{gw}"
@@ -436,11 +444,11 @@ async def graph_command(update, context):
     if not message or not user or user.is_bot or not chat or chat.id != service.config.chat_id:
         return
     if len(context.args) > 1:
-        await message.reply_text("Использование: /graph [density|history|form]")
+        await message.reply_text("Использование: /graph [density|history|form|rebels]")
         return
     choice = context.args[0].lower() if context.args else "density"
-    if choice not in ("density", "latest", "history", "form"):
-        await message.reply_text("Использование: /graph [density|history|form]")
+    if choice not in ("density", "latest", "history", "form", "rebels"):
+        await message.reply_text("Использование: /graph [density|history|form|rebels]")
         return
     if service.lock.locked():
         await message.reply_text("Данные уже обновляются. Попробуйте ещё раз через минуту.")
@@ -474,6 +482,16 @@ async def graph_command(update, context):
                 await message.reply_text("График формы доступен начиная с третьего тура.")
                 return
             await service.store.ensure_through(gw, bootstrap)
+            if choice == "rebels":
+                spec = await rebels_spec(service.db, gw)
+                if not spec:
+                    await message.reply_text("Для сравнения нужны хотя бы две команды.")
+                    return
+                photo = await asyncio.to_thread(render_rebels, spec)
+                state = "итоги" if any(e["id"] == gw and e.get("finished") and e.get("data_checked")
+                                       for e in bootstrap["events"]) else "предварительно"
+                await message.reply_photo(photo=photo, caption=f"Шаблон против бунтарей · GW{gw} · {state}")
+                return
             if choice == "form":
                 spec = await form_spec(service.db, gw)
                 photo = await asyncio.to_thread(render_form, spec)

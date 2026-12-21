@@ -14,6 +14,7 @@ from telegram.error import Forbidden, TimedOut
 
 from bot import Config, Service, graph_command, race_command, report_command
 from charts import chart_spec
+from rebels import rebels_spec, render_rebels
 from form import form_spec, render_form
 from race import race_spec
 from data import FPL, Store, calculate, due_fixture_groups, connect, historical_ranks, latest_completed, month_phase, rows
@@ -151,14 +152,39 @@ class DataTests(unittest.IsolatedAsyncioTestCase):
         bot.send_media_group.assert_awaited_once()
         args = bot.send_media_group.await_args.kwargs
         self.assertEqual(args["chat_id"], -100)
-        self.assertEqual(len(args["media"]), 4)
+        self.assertEqual(len(args["media"]), 5)
+        self.assertIn("Шаблон против бунтарей", args["media"][0].caption)
         self.assertIn("GW3", args["media"][0].caption)
+
+    async def test_rebels_uses_week_specific_starting_positions(self):
+        await self.seed()
+        spec = await rebels_spec(self.db, 1)
+        self.assertEqual([t["unique"] for t in spec["rows"]], [0, 0])
+        self.assertEqual([t["event_points"] for t in spec["rows"]], [60, 40])
+        await self.db.execute("INSERT INTO players (id, web_name) VALUES (99, 'New player')")
+        await self.db.execute("UPDATE picks SET element_id=99 WHERE entry_id=1 AND gw_id=1 AND position=2")
+        for team in (await rebels_spec(self.db, 1))["rows"]:
+            self.assertAlmostEqual(team["unique"], 100 / 11)
+        self.assertEqual((await rebels_spec(self.db, 2))["rows"][0]["unique"], 0)
+
+    async def test_rebels_manual_and_tied_points(self):
+        service = Service(Config("", -100, 1, 836115, "", ""), self.db, self.fpl, None)
+        message = SimpleNamespace(reply_text=AsyncMock(), reply_photo=AsyncMock())
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=2, is_bot=False),
+                                 effective_chat=SimpleNamespace(id=-100), effective_message=message)
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={"service": service}), args=["rebels"])
+        await graph_command(update, context)
+        self.assertEqual(message.reply_photo.await_args.kwargs["photo"].name, "elimai-rebels-gw3.png")
+        spec = await rebels_spec(self.db, 3)
+        for team in spec["rows"]:
+            team["event_points"] = 10
+        self.assertTrue(render_rebels(spec).read().startswith(b"\x89PNG"))
 
     async def test_graph_rejection_retries_but_timeout_blocks_duplicates(self):
         service = Service(Config("", -100, 1, 836115, "", ""), self.db, self.fpl, None)
         await self.seed()
         await service.pending_graphs({"events": []})
-        bot = SimpleNamespace(send_photo=AsyncMock(side_effect=[Forbidden("blocked"), TimedOut()]))
+        bot = SimpleNamespace(send_media_group=AsyncMock(side_effect=[Forbidden("blocked"), TimedOut()]))
         with self.assertRaises(Forbidden):
             await service.post_graphs(bot, 1)
         self.assertIn(1, await service.pending_graphs(self.bootstrap))

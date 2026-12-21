@@ -39,8 +39,13 @@ Styling does not change score calculations, cup progression or chart commands.
 Every 15 minutes the bot checks for newly finished, data-checked gameweeks.
 The first poll records already closed weeks without posting them. Later polls
 send one album per newly closed week to the configured chat, in order of form
-(from GW3), history for the top ten and full league (from GW2), then density
-using the final cumulative totals for that week. GW1 gets a single photo.
+(from GW3), history for the top ten and full league (from GW2), density using final cumulative
+totals, and the same chart available via `/graph rebels` from GW1.
+
+`/graph rebels` compares each team's gameweek points with the average percentage
+of its starting XI (pick positions 1–11) absent from each other team's XI.
+Captain multipliers and bench picks do not affect uniqueness. Dashed lines mark
+league means. The chart requires at least two teams with complete starting XIs.
 Manual graph requests do not change automatic delivery state.
 
 SQLite metadata stores `graph-baseline` and `graph-post:<gw>`. A confirmed
